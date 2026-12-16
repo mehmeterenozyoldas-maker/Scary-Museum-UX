@@ -1,0 +1,10 @@
+{
+  "name": "Visceral Frosted Glass Hand",
+  "description": "Ethereal tactile WebGL and TouchDesigner-style audiovisual installation featuring an articulated 3D hand behind frosted glass, ping-pong thermal condensation feedback, curl-noise caustic particles, dual-hand gesture resonance, and spatial convolution audio.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
