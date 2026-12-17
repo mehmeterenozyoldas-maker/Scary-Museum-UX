@@ -10,10 +10,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CameraAnglePreset,
   GestureKind,
   InputSourceMode,
   InstallationParams,
   LiveTelemetry,
+  MaterialLensMode,
   OperatorId,
   QualityTier,
   WireConnection,
@@ -277,6 +279,20 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
     { id: 'spread', label: 'Spread' },
   ];
 
+  const cameraAngles: Array<{ id: CameraAnglePreset; label: string }> = [
+    { id: 'front', label: 'Front' },
+    { id: 'macro', label: 'Macro' },
+    { id: 'oblique', label: 'Oblique' },
+    { id: 'overhead', label: 'Top' },
+  ];
+
+  const lensModes: Array<{ id: MaterialLensMode; label: string }> = [
+    { id: 'dermal', label: 'Dermal' },
+    { id: 'xray', label: 'X-Ray' },
+    { id: 'thermal', label: 'Thermal' },
+    { id: 'hybrid', label: 'Hybrid' },
+  ];
+
   const inspectedWire = inspectedWireId
     ? wires.find((w) => w.id === inspectedWireId) ?? null
     : null;
@@ -405,6 +421,14 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">
             Spores: {telemetry.activeParticles}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="uppercase">
+            Lens: <strong className="text-[#E6E3EC] font-normal">{telemetry.activeLens}</strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="uppercase">
+            Cam: <strong className="text-[#E6E3EC] font-normal">{telemetry.activeCameraAngle}</strong>
           </span>
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">
@@ -566,6 +590,24 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
                   value={params.cinematicRigIntensity}
                   onChange={(v) => onChangeParams({ cinematicRigIntensity: v })}
                 />
+              </div>
+
+              <div className="grid grid-cols-4 gap-1" role="group" aria-label="Camera angle presets">
+                {cameraAngles.map((ang) => (
+                  <button
+                    key={ang.id}
+                    type="button"
+                    aria-pressed={params.cameraAngle === ang.id}
+                    onClick={() => onChangeParams({ cameraAngle: ang.id })}
+                    className={`py-0.5 text-[9px] font-td-mono border cursor-pointer ${
+                      params.cameraAngle === ang.id
+                        ? 'border-[#A89FBD] bg-[#A89FBD]/18 text-[#E6E3EC]'
+                        : 'border-[#26252B] bg-[#161619] text-[#8A8694] hover:text-[#E6E3EC]'
+                    }`}
+                  >
+                    {ang.label}
+                  </button>
+                ))}
               </div>
 
               <div className="grid grid-cols-[1fr_auto] gap-1.5 items-center pt-0.5">
@@ -731,7 +773,7 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-[1fr_1fr_auto] gap-1.5 items-center">
+              <div className="grid grid-cols-2 gap-2">
                 <ParameterSlider
                   id="fb-evap"
                   label="Evap"
@@ -744,8 +786,17 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
                   value={params.dropletIntensity}
                   onChange={(v) => onChangeParams({ dropletIntensity: v })}
                 />
-                <label className="flex flex-col items-end gap-0.5 cursor-pointer">
-                  <span className="text-[9px] text-[#8A8694]">Heat</span>
+              </div>
+
+              <div className="grid grid-cols-[1fr_auto] gap-2 items-center">
+                <ParameterSlider
+                  id="fb-crystal"
+                  label="Frost Crystals"
+                  value={params.crystalGrowthRate}
+                  onChange={(v) => onChangeParams({ crystalGrowthRate: v })}
+                />
+                <label className="flex items-center gap-1.5 cursor-pointer pt-1">
+                  <span className="text-[10px] text-[#8A8694]">Heat</span>
                   <input
                     type="color"
                     aria-label="Heat tint color"
@@ -795,6 +846,20 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
                   onChange={(v) => onChangeParams({ fingertipEmission: v })}
                 />
               </div>
+              <div className="grid grid-cols-2 gap-2">
+                <ParameterSlider
+                  id="pt-props"
+                  label="Glass Props"
+                  value={params.propDensity}
+                  onChange={(v) => onChangeParams({ propDensity: v })}
+                />
+                <ParameterSlider
+                  id="pt-bounce"
+                  label="Bounce"
+                  value={params.propBounciness}
+                  onChange={(v) => onChangeParams({ propBounciness: v })}
+                />
+              </div>
             </div>
 
             {/* 5. displace1 MAT */}
@@ -821,6 +886,24 @@ export const OperatorNetwork: React.FC<OperatorNetworkProps> = ({
                   </button>
                   <span className="font-td-mono text-[10px] text-[#A89FBD]">MAT</span>
                 </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1" role="group" aria-label="Optical material lens modes">
+                {lensModes.map((lens) => (
+                  <button
+                    key={lens.id}
+                    type="button"
+                    aria-pressed={params.lensMode === lens.id}
+                    onClick={() => onChangeParams({ lensMode: lens.id })}
+                    className={`py-0.5 text-[9px] font-td-mono border cursor-pointer ${
+                      params.lensMode === lens.id
+                        ? 'border-[#A89FBD] bg-[#A89FBD]/18 text-[#E6E3EC]'
+                        : 'border-[#26252B] bg-[#161619] text-[#8A8694] hover:text-[#E6E3EC]'
+                    }`}
+                  >
+                    {lens.label}
+                  </button>
+                ))}
               </div>
 
               <div className="grid grid-cols-2 gap-2">

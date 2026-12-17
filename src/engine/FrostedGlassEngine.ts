@@ -6,6 +6,7 @@ import {
   disposeHandRig,
   HandRigInstance,
   readRigFingertipsWorld,
+  setHandRigLensMode,
 } from './handRig';
 import { AbstractFaceRig, createAbstractFaceRig } from './faceRig';
 import {
@@ -40,12 +41,32 @@ import {
 import { SpatialGlassAudioEngine } from './audioEngine';
 import { WebcamHandTracker } from './webcamTracker';
 import {
+  ChamberPropBody,
+  createChamberPropsState,
+  MAX_CHAMBER_PROPS,
+  stepChamberProps,
+} from './chamberProps';
+import {
   InputSourceMode,
   InstallationParams,
   JointPose3D,
   LiveTelemetry,
+  MaterialLensMode,
   WireConnection,
 } from './types';
+
+function lensModeToUniform(mode: MaterialLensMode): number {
+  switch (mode) {
+    case 'xray':
+      return 1;
+    case 'thermal':
+      return 2;
+    case 'hybrid':
+      return 3;
+    default:
+      return 0;
+  }
+}
 
 const MAX_PARTICLES = 3000;
 const MINI_RES = 48;
@@ -161,6 +182,13 @@ export class FrostedGlassEngine {
   private causticRibbonMats: THREE.MeshBasicMaterial[] = [];
   private chamberGrid: THREE.LineSegments;
   private backGlowPlane: THREE.Mesh;
+  private propBodies: ChamberPropBody[] = createChamberPropsState();
+  private propMeshes: THREE.Mesh[] = [];
+  private propMaterials: THREE.MeshPhysicalMaterial[] = [];
+  private propGeometries: THREE.BufferGeometry[] = [];
+  private allTipsForProps: JointPose3D[] = Array.from({ length: 10 }, () => ({ x: 0, y: 0, z: -9 }));
+  private pinchCenterScratch: JointPose3D = { x: 0, y: 0, z: 0 };
+  private lastPropChimeMs = 0;
 
   // Audio & Webcam
   private audio = new SpatialGlassAudioEngine();
@@ -332,6 +360,9 @@ export class FrostedGlassEngine {
     this.particlesMesh = this.createParticleField();
     this.scene.add(this.particlesMesh);
 
+    // Tactile floating optical glass props (spheres, crystal prisms, shards)
+    this.createChamberProps();
+
     // Dual-hand opposing fingertip harmonic filaments + midpoint spark crystals
     this.filamentPositions = new Float32Array(TOTAL_FILAMENT_VERTS * 3);
     this.filamentGeometry = new THREE.BufferGeometry();
@@ -419,6 +450,7 @@ export class FrostedGlassEngine {
         uWriteB: { value: new THREE.Vector2(0.5, 0.5) },
         uWriteActive: { value: 0 },
         uFracture: { value: new THREE.Vector3(0.5, 0.5, 0) },
+        uCrystalGrowth: { value: this.params.crystalGrowthRate },
       },
       vertexShader: FULLSCREEN_VERTEX_SHADER,
       fragmentShader: FEEDBACK_FRAGMENT_SHADER,
@@ -477,6 +509,8 @@ export class FrostedGlassEngine {
         uPinchWeight: { value: 0.05 },
         uFistWeight: { value: 0.05 },
         uSpreadWeight: { value: 0.2 },
+        uCrystalGrowth: { value: this.params.crystalGrowthRate },
+        uLensMode: { value: lensModeToUniform(this.params.lensMode) },
         uLowCost: { value: this.isSoftwareGl || this.params.qualityTier === 'balanced' ? 1.0 : 0.0 },
       },
       vertexShader: FULLSCREEN_VERTEX_SHADER,
@@ -581,6 +615,42 @@ export class FrostedGlassEngine {
       opacity: 0.34,
     });
     return new THREE.LineSegments(geo, mat);
+  }
+
+  private createChamberProps(): void {
+    const sphereGeo = new THREE.SphereGeometry(1, 24, 18);
+    const prismGeo = new THREE.OctahedronGeometry(1.12, 0);
+    const shardGeo = new THREE.CylinderGeometry(0.18, 0.72, 2.35, 6);
+    this.propGeometries.push(sphereGeo, prismGeo, shardGeo);
+
+    for (let i = 0; i < MAX_CHAMBER_PROPS && i < this.propBodies.length; i++) {
+      const body = this.propBodies[i];
+      const geo =
+        body.kind === 'sphere' ? sphereGeo : body.kind === 'prism' ? prismGeo : shardGeo;
+      const baseHex = i % 2 === 0 ? this.params.sporeColorA : this.params.sporeColorB;
+      const mat = new THREE.MeshPhysicalMaterial({
+        color: baseHex,
+        emissive: baseHex,
+        emissiveIntensity: 0.24,
+        roughness: 0.08,
+        metalness: 0.14,
+        iridescence: 0.95,
+        iridescenceIOR: 1.35,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.06,
+        envMapIntensity: 1.75,
+        transparent: true,
+        opacity: 0.82,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(body.x, body.y, body.z);
+      mesh.rotation.set(body.rx, body.ry, body.rz);
+      mesh.scale.setScalar(body.radius);
+      mesh.castShadow = !this.isSoftwareGl;
+      this.scene.add(mesh);
+      this.propMeshes.push(mesh);
+      this.propMaterials.push(mat);
+    }
   }
 
   private createParticleField(): THREE.InstancedMesh {
@@ -754,15 +824,26 @@ export class FrostedGlassEngine {
     }
 
     this.rightRig.root.visible = next.mirrorHand;
+    setHandRigLensMode(this.leftRig, next.lensMode);
+    setHandRigLensMode(this.rightRig, next.lensMode);
+
+    this.fbMaterial.uniforms.uCrystalGrowth.value = next.crystalGrowthRate;
     this.compositeMaterial.uniforms.uFrostTint.value.copy(_frostColor);
     this.compositeMaterial.uniforms.uHeatTint.value.copy(_heatColor);
     this.compositeMaterial.uniforms.uIridescence.value = next.iridescenceStrength;
+    this.compositeMaterial.uniforms.uCrystalGrowth.value = next.crystalGrowthRate;
+    this.compositeMaterial.uniforms.uLensMode.value = lensModeToUniform(next.lensMode);
     this.compositeMaterial.uniforms.uLowCost.value =
       this.isSoftwareGl || next.qualityTier === 'balanced' ? 1.0 : 0.0;
     this.bloomThresholdMat.uniforms.uHeatTint.value.copy(_heatColor);
 
     for (let i = 0; i < this.causticRibbonMats.length; i++) {
       this.causticRibbonMats[i].color.set(i % 2 === 0 ? next.sporeColorA : next.sporeColorB);
+    }
+    for (let i = 0; i < this.propMaterials.length; i++) {
+      const hex = i % 2 === 0 ? next.sporeColorA : next.sporeColorB;
+      this.propMaterials[i].color.set(hex);
+      this.propMaterials[i].emissive.set(hex);
     }
 
     if (prevAudio !== next.audioEnabled) {
@@ -1036,6 +1117,7 @@ export class FrostedGlassEngine {
       this.pointerY,
       this.params.heatTint,
       webcamSample?.facePose,
+      this.params.lensMode,
     );
 
     // Stamp warm breath fog onto FBO when face approaches close
@@ -1281,7 +1363,70 @@ export class FrostedGlassEngine {
       feedbackEnergy,
     );
 
-    // Reactive Cinematography: Spring Dolly, Parallax Sway, Focus Rack & Dual Rim Lighting
+    // Step floating tactile physical props inside the glass chamber
+    for (let i = 0; i < 5; i++) {
+      const lt = this.leftTipsWorld[i];
+      this.allTipsForProps[i].x = lt.x;
+      this.allTipsForProps[i].y = lt.y;
+      this.allTipsForProps[i].z = lt.z;
+      if (this.params.mirrorHand) {
+        const rt = this.rightTipsWorld[i];
+        this.allTipsForProps[i + 5].x = rt.x;
+        this.allTipsForProps[i + 5].y = rt.y;
+        this.allTipsForProps[i + 5].z = rt.z;
+      } else {
+        this.allTipsForProps[i + 5].x = 0;
+        this.allTipsForProps[i + 5].y = 0;
+        this.allTipsForProps[i + 5].z = -9;
+      }
+    }
+
+    let pinchCenter: JointPose3D | null = null;
+    if (this.gestureState.weights.pinch > 0.45) {
+      this.pinchCenterScratch.x = (this.leftTipsWorld[0].x + this.leftTipsWorld[1].x) * 0.5;
+      this.pinchCenterScratch.y = (this.leftTipsWorld[0].y + this.leftTipsWorld[1].y) * 0.5;
+      this.pinchCenterScratch.z = (this.leftTipsWorld[0].z + this.leftTipsWorld[1].z) * 0.5;
+      pinchCenter = this.pinchCenterScratch;
+    }
+
+    const propRes = stepChamberProps(
+      this.propBodies,
+      this.allTipsForProps,
+      this.gestureState.weights,
+      mirrorProximity,
+      pinchCenter,
+      this.params.propDensity,
+      this.params.propBounciness,
+      dt,
+      this.simTime,
+      nowMs,
+    );
+
+    for (let i = 0; i < this.propMeshes.length; i++) {
+      const mesh = this.propMeshes[i];
+      const body = this.propBodies[i];
+      const active = i < propRes.activeCount;
+      mesh.visible = active;
+      if (!active) continue;
+      mesh.position.set(body.x, body.y, body.z);
+      mesh.rotation.set(body.rx, body.ry, body.rz);
+      const mat = this.propMaterials[i];
+      mat.emissiveIntensity =
+        (this.params.lensMode === 'xray' ? 0.42 : 0.24) + body.impactFlash * 1.45;
+    }
+
+    if (propRes.impactIntensity > 0.2 && nowMs - this.lastPropChimeMs > 125) {
+      this.lastPropChimeMs = nowMs;
+      this.audio.triggerContactChime(
+        Math.max(0, propRes.impactPropIndex) % 5,
+        propRes.impactIntensity * 0.85,
+        propRes.impactX,
+      );
+      _projVec.set(propRes.impactX, propRes.impactY, -0.18);
+      this.spawnFingertipSpores(_projVec, 6, 0.8);
+    }
+
+    // Reactive Cinematography: Spring Dolly, Parallax Sway, Camera Angle Presets, Focus Rack & Dual Rim Lighting
     const handCenterX = rightFrame ? (leftFrame.wrist.x + rightFrame.wrist.x) * 0.5 : leftFrame.wrist.x;
     const handCenterY = rightFrame ? (leftFrame.wrist.y + rightFrame.wrist.y) * 0.5 : leftFrame.wrist.y;
     const motionScale = this.prefersReducedMotion ? 0.25 : 1.0;
@@ -1293,6 +1438,7 @@ export class FrostedGlassEngine {
       handCenterY,
       this.params.cinematicRigIntensity * motionScale,
       mod.cameraDollyDelta,
+      this.params.cameraAngle,
     );
     const camLerp = Math.min(1, dt * 3.8);
     this.camera.position.x += (camTargets.posX - this.camera.position.x) * camLerp;
@@ -1382,6 +1528,7 @@ export class FrostedGlassEngine {
     this.fbMaterial.uniforms.uDiffusion.value = this.params.diffusionSpread;
     this.fbMaterial.uniforms.uEvaporation.value = this.params.evaporationRate;
     this.fbMaterial.uniforms.uDropletIntensity.value = this.params.dropletIntensity;
+    this.fbMaterial.uniforms.uCrystalGrowth.value = this.params.crystalGrowthRate;
     this.fbMaterial.uniforms.uDt.value = dt;
     this.fbMaterial.uniforms.uTime.value = this.simTime;
 
@@ -1405,6 +1552,8 @@ export class FrostedGlassEngine {
     this.compositeMaterial.uniforms.uDofStrength.value = this.params.dofStrength;
     this.compositeMaterial.uniforms.uFocusDepth.value = this.smoothFocusDepth;
     this.compositeMaterial.uniforms.uIridescence.value = this.params.iridescenceStrength;
+    this.compositeMaterial.uniforms.uCrystalGrowth.value = this.params.crystalGrowthRate;
+    this.compositeMaterial.uniforms.uLensMode.value = lensModeToUniform(this.params.lensMode);
     this.compositeMaterial.uniforms.uPressWeight.value = this.gestureState.weights.press;
     this.compositeMaterial.uniforms.uPinchWeight.value = this.gestureState.weights.pinch;
     this.compositeMaterial.uniforms.uFistWeight.value = this.gestureState.weights.fist;
@@ -1432,6 +1581,10 @@ export class FrostedGlassEngine {
         fractureIntensity: this.fractureEnergy,
         cameraFocusDepth: this.smoothFocusDepth,
         writeActive: writeState.active,
+        propEnergy: propRes.totalEnergy,
+        crystalCoverage: Math.min(1, (this.smoothFaceProximity * 0.72 + 0.24) * this.params.crystalGrowthRate),
+        activeLens: this.params.lensMode,
+        activeCameraAngle: this.params.cameraAngle,
         wireValues: mod.wireValues,
         fps: this.currentFps,
         choreographyActive,
@@ -1578,6 +1731,8 @@ export class FrostedGlassEngine {
       this.causticRibbonMats[0]?.map?.dispose();
     }
     for (const m of this.causticRibbonMats) m.dispose();
+    for (const g of this.propGeometries) g.dispose();
+    for (const m of this.propMaterials) m.dispose();
     this.chamberGrid.geometry.dispose();
     (this.chamberGrid.material as THREE.Material).dispose();
     this.backGlowPlane.geometry.dispose();

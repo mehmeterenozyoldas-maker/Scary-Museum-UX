@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Eye } from 'lucide-react';
 import { TopBar } from './components/TopBar';
+import { PatchesPopover } from './components/PatchesPopover';
+import { CueSequencerBar } from './components/CueSequencerBar';
 import { OperatorNetwork } from './components/OperatorNetwork';
 import { FrostedGlassEngine } from './engine/FrostedGlassEngine';
 import {
@@ -10,11 +12,22 @@ import {
   getPresetById,
 } from './engine/presets';
 import {
+  decodePatchHash,
+  encodePatchHash,
+  loadSavedPatches,
+  loadSequencerCues,
+  savePatchesToStorage,
+  saveSequencerCues,
+} from './engine/patchStorage';
+import { stepCueSequencer } from './engine/sequencer';
+import {
   InputSourceMode,
   InstallationParams,
   LiveTelemetry,
   OperatorId,
   PresetId,
+  SavedPatchRecord,
+  SequencerCue,
   WireConnection,
 } from './engine/types';
 
@@ -30,6 +43,10 @@ const INITIAL_TELEMETRY: LiveTelemetry = {
   fractureIntensity: 0,
   cameraFocusDepth: 0.25,
   writeActive: false,
+  propEnergy: 0,
+  crystalCoverage: 0.12,
+  activeLens: 'dermal',
+  activeCameraAngle: 'front',
   wireValues: {},
   fps: 60,
   choreographyActive: false,
@@ -38,6 +55,23 @@ const INITIAL_TELEMETRY: LiveTelemetry = {
   webcamError: null,
   chimeCount: 0,
 };
+
+const INTERPOLATED_CUE_KEYS: Array<keyof InstallationParams> = [
+  'frostDensity',
+  'refractionStrength',
+  'chromaticDispersion',
+  'iridescenceStrength',
+  'bloomStrength',
+  'dofStrength',
+  'trailPersistence',
+  'diffusionSpread',
+  'evaporationRate',
+  'dropletIntensity',
+  'particleDensity',
+  'turbulence',
+  'buoyancy',
+  'fingertipEmission',
+];
 
 const TARGET_PARAM_FOR_OP: Record<OperatorId, WireConnection['targetParam']> = {
   cam1: 'refraction',
@@ -53,13 +87,25 @@ export default function App() {
   const miniCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<FrostedGlassEngine | null>(null);
 
-  const [activePreset, setActivePreset] = useState<PresetId>(CURATED_PRESETS[0].id);
-  const [params, setParams] = useState<InstallationParams>(() => ({
-    ...DEFAULT_PARAMS,
-    ...CURATED_PRESETS[0].params,
-  }));
+  const [initialHashPayload] = useState(() =>
+    typeof window !== 'undefined' ? decodePatchHash(window.location.hash) : null,
+  );
+
+  const [activePreset, setActivePreset] = useState<PresetId>(
+    () => initialHashPayload?.presetId ?? CURATED_PRESETS[0].id,
+  );
+  const [params, setParams] = useState<InstallationParams>(() => {
+    const presetBase = getPresetById(initialHashPayload?.presetId ?? CURATED_PRESETS[0].id).params;
+    return {
+      ...DEFAULT_PARAMS,
+      ...presetBase,
+      ...(initialHashPayload?.params ?? {}),
+    };
+  });
   const [wires, setWires] = useState<WireConnection[]>(() =>
-    DEFAULT_WIRES.map((w) => ({ ...w })),
+    initialHashPayload?.wires
+      ? initialHashPayload.wires.map((w) => ({ ...w }))
+      : DEFAULT_WIRES.map((w) => ({ ...w })),
   );
   const [inputMode, setInputMode] = useState<InputSourceMode>('pointer');
   const [telemetry, setTelemetry] = useState<LiveTelemetry>(INITIAL_TELEMETRY);
@@ -70,6 +116,17 @@ export default function App() {
   const [networkCollapsed, setNetworkCollapsed] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+
+  // MVP2: Saved Patch Bank & Timeline Cue Sequencer
+  const [savedPatches, setSavedPatches] = useState<SavedPatchRecord[]>(() => loadSavedPatches());
+  const [patchesOpen, setPatchesOpen] = useState(false);
+  const [cues, setCues] = useState<SequencerCue[]>(() => loadSequencerCues());
+  const [seqPlaying, setSeqPlaying] = useState(false);
+  const [seqLooping, setSeqLooping] = useState(true);
+  const [seqExpanded, setSeqExpanded] = useState(false);
+  const [activeCueIndex, setActiveCueIndex] = useState(0);
+  const [elapsedInCue, setElapsedInCue] = useState(0);
+  const cueStateRef = useRef({ index: 0, elapsed: 0 });
 
   // Mount WebGL engine once
   useEffect(() => {
@@ -120,6 +177,9 @@ export default function App() {
     document.body.dataset.preset = activePreset;
     document.body.dataset.writeMode = params.writeMode ? 'true' : 'false';
     document.body.dataset.writeActive = telemetry.writeActive ? 'true' : 'false';
+    document.body.dataset.lens = params.lensMode;
+    document.body.dataset.cameraAngle = params.cameraAngle;
+    document.body.dataset.seqPlaying = seqPlaying ? 'true' : 'false';
   }, [
     exhibitionMode,
     telemetry.dominantGesture,
@@ -128,6 +188,9 @@ export default function App() {
     params.mirrorHand,
     params.dualCounterpoint,
     params.writeMode,
+    params.lensMode,
+    params.cameraAngle,
+    seqPlaying,
     activePreset,
   ]);
 
@@ -204,6 +267,185 @@ export default function App() {
     engineRef.current?.clearCondensation();
   }, []);
 
+  const applyCueImmediate = useCallback((cue: SequencerCue) => {
+    const preset = getPresetById(cue.presetId);
+    setActivePreset(cue.presetId);
+    setParams((prev) => ({
+      ...prev,
+      ...preset.params,
+      lensMode: cue.lensMode,
+      cameraAngle: cue.cameraAngle,
+      forcedGesture: cue.gesture,
+    }));
+  }, []);
+
+  // Timeline Cue Sequencer continuous loop (stays active in Exhibition Mode [H])
+  useEffect(() => {
+    if (!seqPlaying || cues.length === 0) return;
+
+    let rafId = 0;
+    let lastMs = performance.now();
+
+    const stepLoop = () => {
+      const now = performance.now();
+      const dt = Math.min(0.1, Math.max(0.001, (now - lastMs) / 1000));
+      lastMs = now;
+
+      const tick = stepCueSequencer(
+        cues,
+        cueStateRef.current.index,
+        cueStateRef.current.elapsed,
+        dt,
+        seqLooping,
+      );
+      cueStateRef.current.index = tick.activeIndex;
+      cueStateRef.current.elapsed = tick.elapsedInCue;
+
+      setActiveCueIndex(tick.activeIndex);
+      setElapsedInCue(tick.elapsedInCue);
+
+      const curCue = cues[tick.activeIndex];
+      const nextCue = cues[tick.nextIndex];
+
+      if (tick.cueChanged && curCue) {
+        applyCueImmediate(curCue);
+      } else if (tick.fadeProgress > 0 && curCue && nextCue && curCue.id !== nextCue.id) {
+        const aParams = getPresetById(curCue.presetId).params;
+        const bParams = getPresetById(nextCue.presetId).params;
+        const t = tick.fadeProgress * tick.fadeProgress * (3 - 2 * tick.fadeProgress);
+        const blended: Partial<InstallationParams> = {};
+        for (const key of INTERPOLATED_CUE_KEYS) {
+          const va = (aParams[key] ?? DEFAULT_PARAMS[key]) as number;
+          const vb = (bParams[key] ?? DEFAULT_PARAMS[key]) as number;
+          (blended as Record<string, number>)[key] = va + (vb - va) * t;
+        }
+        setParams((prev) => ({ ...prev, ...blended }));
+      }
+
+      if (tick.finished) {
+        setSeqPlaying(false);
+        return;
+      }
+      rafId = requestAnimationFrame(stepLoop);
+    };
+
+    rafId = requestAnimationFrame(stepLoop);
+    return () => cancelAnimationFrame(rafId);
+  }, [seqPlaying, cues, seqLooping, applyCueImmediate]);
+
+  const handleSavePatch = useCallback(
+    (name: string) => {
+      const record: SavedPatchRecord = {
+        id: `patch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        createdAt: Date.now(),
+        presetId: activePreset,
+        params: { ...params, audioEnabled: false },
+        wires: wires.map((w) => ({ ...w })),
+      };
+      setSavedPatches((prev) => {
+        const next = [record, ...prev];
+        savePatchesToStorage(next);
+        return next;
+      });
+    },
+    [activePreset, params, wires],
+  );
+
+  const handleLoadPatch = useCallback(
+    (id: string) => {
+      const found = savedPatches.find((p) => p.id === id);
+      if (!found) return;
+      setSeqPlaying(false);
+      setActivePreset(found.presetId);
+      setParams((prev) => ({
+        ...prev,
+        ...found.params,
+        audioEnabled: prev.audioEnabled,
+      }));
+      if (found.wires.length > 0) {
+        setWires(found.wires.map((w) => ({ ...w })));
+      }
+      setPatchesOpen(false);
+    },
+    [savedPatches],
+  );
+
+  const handleDeletePatch = useCallback((id: string) => {
+    setSavedPatches((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      savePatchesToStorage(next);
+      return next;
+    });
+  }, []);
+
+  const handleCopyShareLink = useCallback(async (): Promise<boolean> => {
+    const hash = encodePatchHash(params, wires, activePreset);
+    try {
+      window.history.replaceState(null, '', hash);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(window.location.href);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }, [params, wires, activePreset]);
+
+  const handleSelectCue = useCallback(
+    (index: number) => {
+      const cue = cues[index];
+      if (!cue) return;
+      cueStateRef.current = { index, elapsed: 0 };
+      setActiveCueIndex(index);
+      setElapsedInCue(0);
+      applyCueImmediate(cue);
+    },
+    [cues, applyCueImmediate],
+  );
+
+  const handleToggleSeqPlay = useCallback(() => {
+    setSeqPlaying((prev) => {
+      if (!prev && cues[cueStateRef.current.index]) {
+        applyCueImmediate(cues[cueStateRef.current.index]);
+      }
+      return !prev;
+    });
+  }, [cues, applyCueImmediate]);
+
+  const handleAddCue = useCallback(() => {
+    const presetName = getPresetById(activePreset).name.split(' ')[0];
+    const newCue: SequencerCue = {
+      id: `cue-${Date.now()}`,
+      label: `${presetName} · ${params.lensMode}`,
+      presetId: activePreset,
+      lensMode: params.lensMode,
+      cameraAngle: params.cameraAngle,
+      gesture: params.forcedGesture,
+      durationSec: 6,
+      fadeSec: 1.8,
+    };
+    setCues((prev) => {
+      const next = [...prev, newCue];
+      saveSequencerCues(next);
+      return next;
+    });
+    setSeqExpanded(true);
+  }, [activePreset, params.lensMode, params.cameraAngle, params.forcedGesture]);
+
+  const handleRemoveCue = useCallback((id: string) => {
+    setCues((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((c) => c.id !== id);
+      saveSequencerCues(next);
+      const clampedIdx = Math.min(cueStateRef.current.index, next.length - 1);
+      cueStateRef.current = { index: clampedIdx, elapsed: 0 };
+      setActiveCueIndex(clampedIdx);
+      setElapsedInCue(0);
+      return next;
+    });
+  }, []);
+
   // Keyboard shortcuts: H = Exhibition Mode, M = Mirror Hand, 0-4 = Gestures
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -264,7 +506,7 @@ export default function App() {
           exhibitionMode ? 'opacity-0' : 'opacity-100'
         }`}
       >
-        <div className={exhibitionMode ? 'pointer-events-none' : 'pointer-events-auto'}>
+        <div className={`relative ${exhibitionMode ? 'pointer-events-none' : 'pointer-events-auto'}`}>
           <TopBar
             activePreset={activePreset}
             onSelectPreset={handleSelectPreset}
@@ -272,6 +514,18 @@ export default function App() {
             onToggleRecord={handleToggleRecord}
             isRecording={isRecording}
             onToggleExhibition={() => setExhibitionMode(true)}
+            patchesOpen={patchesOpen}
+            onTogglePatches={() => setPatchesOpen((v) => !v)}
+            savedPatchCount={savedPatches.length}
+          />
+          <PatchesPopover
+            open={patchesOpen && !exhibitionMode}
+            onClose={() => setPatchesOpen(false)}
+            savedPatches={savedPatches}
+            onSavePatch={handleSavePatch}
+            onLoadPatch={handleLoadPatch}
+            onDeletePatch={handleDeletePatch}
+            onCopyShareLink={handleCopyShareLink}
           />
         </div>
 
@@ -279,6 +533,20 @@ export default function App() {
         <main className="flex-1 pointer-events-none" />
 
         <div className={exhibitionMode ? 'pointer-events-none' : 'pointer-events-auto'}>
+          <CueSequencerBar
+            cues={cues}
+            activeIndex={activeCueIndex}
+            elapsedInCue={elapsedInCue}
+            playing={seqPlaying}
+            looping={seqLooping}
+            expanded={seqExpanded}
+            onToggleExpanded={() => setSeqExpanded((v) => !v)}
+            onTogglePlay={handleToggleSeqPlay}
+            onToggleLoop={() => setSeqLooping((v) => !v)}
+            onAddCue={handleAddCue}
+            onSelectCue={handleSelectCue}
+            onRemoveCue={handleRemoveCue}
+          />
           <OperatorNetwork
             params={params}
             onChangeParams={handleChangeParams}

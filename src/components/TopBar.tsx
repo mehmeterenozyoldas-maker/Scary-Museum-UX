@@ -1,5 +1,5 @@
 import React from 'react';
-import { Camera, EyeOff, Film, Square } from 'lucide-react';
+import { Bookmark, Camera, EyeOff, Film, Square } from 'lucide-react';
 import { CURATED_PRESETS } from '../engine/presets';
 import { PresetId } from '../engine/types';
 
@@ -10,6 +10,9 @@ interface TopBarProps {
   onToggleRecord: () => void;
   isRecording: boolean;
   onToggleExhibition: () => void;
+  patchesOpen: boolean;
+  onTogglePatches: () => void;
+  savedPatchCount: number;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -19,6 +22,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleRecord,
   isRecording,
   onToggleExhibition,
+  patchesOpen,
+  onTogglePatches,
+  savedPatchCount,
 }) => {
   return (
     <header className="w-full bg-[#111111]/95 border-b border-[#26252B] px-3 py-1.5 md:py-0 md:h-11 flex flex-wrap md:flex-nowrap items-center justify-between gap-x-4 gap-y-1.5 select-none z-20 shrink-0">
@@ -29,7 +35,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </span>
       </div>
 
-      {/* Zone 2: Curated Magical Presets */}
+      {/* Zone 2: Curated Magical Presets + Saved Patch Bank */}
       <nav
         aria-label="Curated presets"
         className="order-3 md:order-2 w-full md:w-auto flex items-center gap-1 overflow-x-auto td-scroll py-0.5"
@@ -52,6 +58,21 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
           );
         })}
+
+        <button
+          type="button"
+          data-patches-trigger="true"
+          aria-expanded={patchesOpen}
+          onClick={onTogglePatches}
+          className={`ml-1 px-2.5 py-1 text-[11px] font-td-mono border flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+            patchesOpen
+              ? 'bg-[#A89FBD]/22 border-[#A89FBD] text-[#E6E3EC]'
+              : 'bg-[#161619] border-[#34323D] text-[#E6E3EC] hover:border-[#A89FBD]'
+          }`}
+        >
+          <Bookmark className="w-3 h-3 text-[#A89FBD]" />
+          <span>Patches{savedPatchCount > 0 ? ` (${savedPatchCount})` : ''}</span>
+        </button>
       </nav>
 
       {/* Zone 3: Capture & Exhibition Actions */}

@@ -22,6 +22,7 @@ export const FEEDBACK_FRAGMENT_SHADER = /* glsl */ `
   uniform float uDiffusion;
   uniform float uEvaporation;
   uniform float uDropletIntensity;
+  uniform float uCrystalGrowth;
   uniform float uDt;
   uniform float uTime;
   uniform float uAspect;
@@ -80,6 +81,14 @@ export const FEEDBACK_FRAGMENT_SHADER = /* glsl */ `
     float beadNoise = hash12(floor(vUv * vec2(120.0, 80.0)) + vec2(floor(uTime * 1.5), 0.0));
     float dropletPull = smoothstep(0.46, 0.88, aboveMoisture) * uDropletIntensity * (0.28 + 0.42 * beadNoise);
     diffused.r = max(diffused.r, aboveMoisture * dropletPull * 0.92);
+
+    // Anisotropic dendritic frost crystal growth along cooling moisture rims
+    float maxNeighborR = max(max(cL.r, cR.r), max(cU.r, cD.r));
+    float crystalMask = smoothstep(0.08, 0.55, maxNeighborR) * (1.0 - smoothstep(0.18, 0.72, c0.g));
+    float crystalNoise = hash12(floor(vUv * vec2(210.0, 160.0)) + vec2(floor(uTime * 0.6), 3.0));
+    float crystalAdvance = maxNeighborR * crystalMask * uCrystalGrowth * (0.045 + 0.085 * crystalNoise) * (uDt * 60.0);
+    diffused.r = clamp(max(diffused.r, diffused.r + crystalAdvance * 0.22), 0.0, 1.0);
+    diffused.b = clamp(diffused.b + crystalAdvance * 0.46, 0.0, 1.0);
 
     // Organic evaporation & slower trail decay when written
     float decayBase = mix(0.948, 0.994, uPersistence);
@@ -140,13 +149,15 @@ export const FEEDBACK_FRAGMENT_SHADER = /* glsl */ `
       state.g = clamp(state.g + palmMist * 0.28, 0.0, 1.0);
     }
 
-    // Approaching human face warm breath fog bloom
-    if (uFaceBreath.w > 0.26 && uFaceBreath.z > 0.05) {
+    // Approaching human face warm breath fog bloom + cool rim crystal nucleation
+    if (uFaceBreath.w > 0.22 && uFaceBreath.z > 0.04) {
       vec2 fDelta = (vUv - uFaceBreath.xy) * vec2(uAspect * 0.85, 0.92);
       float fDist = length(fDelta);
-      float breathCloud = exp(-fDist * fDist * 36.0) * uFaceBreath.z * uFaceBreath.w * 0.17;
-      state.r = clamp(state.r + breathCloud, 0.0, 1.0);
-      state.g = clamp(state.g + breathCloud * 0.56, 0.0, 1.0);
+      float breathCloud = exp(-fDist * fDist * 32.0) * uFaceBreath.z * uFaceBreath.w * 0.21;
+      float outerCrystalRim = exp(-pow(fDist - 0.14, 2.0) * 140.0) * uFaceBreath.w * uCrystalGrowth * 0.26;
+      state.r = clamp(state.r + breathCloud + outerCrystalRim * 0.45, 0.0, 1.0);
+      state.g = clamp(state.g + breathCloud * 0.58, 0.0, 1.0);
+      state.b = clamp(state.b + outerCrystalRim, 0.0, 1.0);
     }
 
     // Expanding dual-hand refractive shockwaves
@@ -252,6 +263,8 @@ export const FROSTED_GLASS_FRAGMENT_SHADER = /* glsl */ `
   uniform float uPinchWeight;
   uniform float uFistWeight;
   uniform float uSpreadWeight;
+  uniform float uCrystalGrowth;
+  uniform float uLensMode; // 0 = dermal, 1 = xray, 2 = thermal, 3 = hybrid
   uniform float uLowCost;
 
   varying vec2 vUv;
@@ -284,6 +297,18 @@ export const FROSTED_GLASS_FRAGMENT_SHADER = /* glsl */ `
     float d = 0.59;
     float e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  }
+
+  vec3 thermalRamp(float t) {
+    vec3 c0 = vec3(0.05, 0.04, 0.16);
+    vec3 c1 = vec3(0.38, 0.09, 0.52);
+    vec3 c2 = vec3(0.88, 0.24, 0.34);
+    vec3 c3 = vec3(0.98, 0.72, 0.22);
+    vec3 c4 = vec3(0.99, 0.97, 0.88);
+    if (t < 0.28) return mix(c0, c1, t / 0.28);
+    if (t < 0.56) return mix(c1, c2, (t - 0.28) / 0.28);
+    if (t < 0.82) return mix(c2, c3, (t - 0.56) / 0.26);
+    return mix(c3, c4, (t - 0.82) / 0.18);
   }
 
   void main() {
@@ -364,10 +389,13 @@ export const FROSTED_GLASS_FRAGMENT_SHADER = /* glsl */ `
     }
     vec3 refracted = accum / float(taps);
 
-    // Crystalline frost sheen + frost vein highlight
+    // Crystalline frost sheen + frost vein highlight + dendritic breath ice needles
+    float coolingMask = clamp(condensation * (1.0 - heat * 0.65), 0.0, 1.0);
+    float crystalNeedles = pow(abs(sin(frostCoord.x * 0.24 + veinBase * 6.5) * cos(frostCoord.y * 0.24 - microB * 5.2)), 4.0)
+      * coolingMask * uCrystalGrowth;
     float frostSheen = (0.035 + effFrost * 0.13) * (0.62 + veinRidge * 0.38) * (1.0 - directContact * 0.65);
     vec3 frostColor = mix(refracted, uFrostTint * (0.12 + refracted * 0.56), frostSheen);
-    frostColor += uFrostTint * veinRidge * effFrost * 0.042 * (1.0 - directContact * 0.6);
+    frostColor += uFrostTint * (veinRidge * effFrost * 0.042 + crystalNeedles * 0.24) * (1.0 - directContact * 0.55);
 
     // Water droplet specular glints
     float dropHighlight = pow(max(0.0, dot(normalize(vec2(fbGrad.x, fbGrad.y + 0.015)), normalize(vec2(0.45, 0.85)))), 8.0);
@@ -375,7 +403,7 @@ export const FROSTED_GLASS_FRAGMENT_SHADER = /* glsl */ `
 
     // Edge Prism Glow along melted contours, shockwaves & stress cracks
     vec3 irid = thinFilmSpectrum(veinRidge * 5.2 + haloEdge * 2.8 + shockOrCrack * 4.5 + uTime * 0.55 + vUv.x * 2.4);
-    float prismMask = haloEdge * 0.095 + veinRidge * effFrost * 0.05 + shockOrCrack * 0.18;
+    float prismMask = haloEdge * 0.095 + veinRidge * effFrost * 0.05 + shockOrCrack * 0.18 + crystalNeedles * 0.12;
     frostColor += irid * prismMask * uIridescence;
     frostColor += uFrostTint * (condensation * 0.075 + haloEdge * 0.08);
     frostColor += uHeatTint * (heat * 0.15 + directContact * 0.1);
@@ -383,6 +411,20 @@ export const FROSTED_GLASS_FRAGMENT_SHADER = /* glsl */ `
     // Selective HDR Bloom composite
     vec3 hdrBloom = texture2D(uBloomTex, vUv).rgb;
     frostColor += hdrBloom * (uBloomStrength * 0.56);
+
+    // Material Lens Post-Grading (X-Ray Radiograph / Thermal Infrared / Hybrid Rim)
+    if (uLensMode > 0.5 && uLensMode < 1.5) {
+      float xrayLuma = dot(frostColor, vec3(0.3, 0.52, 0.18));
+      vec3 radiograph = mix(vec3(0.03, 0.06, 0.11), vec3(0.76, 0.93, 1.0), pow(clamp(xrayLuma * 1.18, 0.0, 1.0), 0.92));
+      frostColor = mix(frostColor, radiograph, 0.72);
+    } else if (uLensMode >= 1.5 && uLensMode < 2.5) {
+      float sceneHeat = dot(refracted, vec3(0.34, 0.44, 0.22));
+      float thermVal = clamp(sceneHeat * 0.85 + heat * 0.58 + directContact * 0.24 - condensation * 0.14, 0.0, 1.0);
+      vec3 flir = thermalRamp(thermVal);
+      frostColor = mix(frostColor, flir + hdrBloom * 0.22, 0.84);
+    } else if (uLensMode >= 2.5) {
+      frostColor += vec3(0.18, 0.24, 0.34) * (haloEdge * 0.35 + crystalNeedles * 0.2);
+    }
 
     // Fist gesture deepens core shadow & cinematic vignette
     vec2 vigUv = vUv - 0.5;

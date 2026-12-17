@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { FingerJointTriple, ProceduralHandFrame, WEBXR_JOINT_NAMES } from './gesture';
+import { MaterialLensMode } from './types';
 
 export interface HandRigInstance {
   side: 'left' | 'right';
@@ -12,6 +13,8 @@ export interface HandRigInstance {
   skinMaterial: THREE.MeshPhysicalMaterial;
   nailMaterial: THREE.MeshPhysicalMaterial;
   jointMaterial: THREE.MeshPhysicalMaterial;
+  boneMaterial: THREE.MeshPhysicalMaterial;
+  lensUniform: { value: number };
   disposables: Array<{ dispose: () => void }>;
 }
 
@@ -1253,11 +1256,14 @@ export function createArticulatedHandRig(
     emissiveIntensity: 0.05,
   });
 
-  // Wrap Hemoglobin SSS + Glass-Contact Soft Tissue Compression + Ischemic Blanch & Hyperemic Halo
+  const lensUniform = { value: 0 };
+
+  // Wrap Hemoglobin SSS + Glass-Contact Soft Tissue Compression + Ischemic Blanch & Lens Modes
   skinMaterial.onBeforeCompile = (shader) => {
     shader.uniforms.uHeatColor = { value: new THREE.Color('#d85278') };
     shader.uniforms.uGlassZ = { value: 0.16 };
     shader.uniforms.uContactGlow = { value: 0.3 };
+    shader.uniforms.uLensMode = lensUniform;
     skinMaterial.userData.shader = shader;
 
     shader.vertexShader =
@@ -1283,6 +1289,7 @@ export function createArticulatedHandRig(
       `uniform vec3 uHeatColor;
        uniform float uGlassZ;
        uniform float uContactGlow;
+       uniform float uLensMode;
        varying vec3 vWorldPosCustom;
        varying vec3 vWorldNormalCustom;\n` +
       shader.fragmentShader.replace(
@@ -1307,7 +1314,22 @@ export function createArticulatedHandRig(
          vec3 capillaryTint = mix(uHeatColor, vec3(0.92, 0.36, 0.48), 0.38);
 
          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.94, 0.87, 0.86), blanchCenter * 0.36);
-         totalEmissiveRadiance += capillaryTint * blush * 0.74 + hemoglobinSSS * (wrapBand * 0.14 + rimSSS * 0.16);`,
+         totalEmissiveRadiance += capillaryTint * blush * 0.74 + hemoglobinSSS * (wrapBand * 0.14 + rimSSS * 0.16);
+
+         if (uLensMode > 0.5 && uLensMode < 1.5) {
+           // X-Ray ghostly cyan epidermis shell
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.32, 0.66, 0.95), 0.75);
+           totalEmissiveRadiance += vec3(0.18, 0.54, 0.88) * (rimSSS * 0.95 + 0.12);
+         } else if (uLensMode >= 1.5 && uLensMode < 2.5) {
+           // Thermal vascular infrared emission
+           float palmWarm = clamp(prox * 0.55 + (1.0 - clamp((vWorldPosCustom.y + 0.6) * 0.5, 0.0, 1.0)) * 0.25 + blush, 0.0, 1.0);
+           vec3 thermCol = mix(vec3(0.38, 0.08, 0.56), vec3(1.0, 0.66, 0.18), palmWarm);
+           totalEmissiveRadiance = thermCol * (0.55 + rimSSS * 0.35 + prox * 0.45);
+         } else if (uLensMode >= 2.5) {
+           // Hybrid Fresnel edge prism + bone reveal contour
+           float edgeIso = pow(1.0 - ndv, 3.0);
+           totalEmissiveRadiance += vec3(0.55, 0.78, 1.0) * edgeIso * 1.15;
+         }`,
       );
   };
   disposables.push(skinMaterial);
@@ -1370,6 +1392,120 @@ export function createArticulatedHandRig(
     distalBone.add(nailMesh);
   }
 
+  // Internal articulated anatomical bone skeleton for X-Ray & Hybrid lens modes
+  const boneMaterial = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color('#eef6ff'),
+    roughness: 0.32,
+    metalness: 0.05,
+    emissive: new THREE.Color('#6db8f2'),
+    emissiveIntensity: 0.72,
+    transparent: true,
+    opacity: 0.92,
+    visible: false,
+  });
+  disposables.push(boneMaterial);
+
+  const shaftGeo = new THREE.CylinderGeometry(0.82, 1.0, 1.0, 10);
+  const condyleGeo = new THREE.SphereGeometry(1.0, 10, 8);
+  disposables.push(shaftGeo, condyleGeo);
+
+  const addBoneSegment = (
+    parent: THREE.Object3D,
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    rad: number,
+  ) => {
+    const dir = to.clone().sub(from);
+    const len = dir.length();
+    if (len < 0.01) return;
+    const shaft = new THREE.Mesh(shaftGeo, boneMaterial);
+    shaft.position.copy(from).addScaledVector(dir, 0.5);
+    shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+    shaft.scale.set(rad, len * 0.94, rad * 0.88);
+    parent.add(shaft);
+
+    const jointCap = new THREE.Mesh(condyleGeo, boneMaterial);
+    jointCap.position.copy(to);
+    jointCap.scale.set(rad * 1.24, rad * 1.15, rad * 1.08);
+    parent.add(jointCap);
+  };
+
+  // Forearm radius & ulna twin bones
+  addBoneSegment(
+    forearmBone,
+    new THREE.Vector3(-0.042 * sideSign, -0.88, -0.008),
+    new THREE.Vector3(-0.036 * sideSign, -0.02, 0.005),
+    0.021,
+  );
+  addBoneSegment(
+    forearmBone,
+    new THREE.Vector3(0.042 * sideSign, -0.88, -0.01),
+    new THREE.Vector3(0.036 * sideSign, -0.02, -0.004),
+    0.019,
+  );
+
+  // Carpal wrist arc + 5 metacarpal shafts + articulated phalanx bones
+  for (let f = 0; f < FINGER_SPECS.length; f++) {
+    const spec = FINGER_SPECS[f];
+    const carpalOrigin = new THREE.Vector3(
+      spec.basePos[0] * 0.36 * sideSign,
+      0.035,
+      spec.basePos[2] * 0.4,
+    );
+    const mcpWorld = new THREE.Vector3(
+      spec.basePos[0] * sideSign,
+      spec.basePos[1],
+      spec.basePos[2],
+    );
+
+    if (spec.name === 'thumb') {
+      // Carpal trapezium anchor + 1st metacarpal on thumbMeta -> proximal & distal phalanges
+      addBoneSegment(
+        wristBone,
+        new THREE.Vector3(-0.04 * sideSign, 0.02, 0.012),
+        mcpWorld,
+        0.018,
+      );
+      const bProx = joints[spec.jointKeys[1]];
+      const bDist = joints[spec.jointKeys[2]];
+      addBoneSegment(
+        bProx,
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, spec.segmentLengths[0], 0),
+        0.018,
+      );
+      addBoneSegment(
+        bDist,
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, spec.segmentLengths[1] + spec.segmentLengths[2] * 0.85, 0),
+        0.014,
+      );
+    } else {
+      addBoneSegment(wristBone, carpalOrigin, mcpWorld, 0.017 - f * 0.0012);
+      const bProx = joints[spec.jointKeys[1]];
+      const bInter = joints[spec.jointKeys[2]];
+      const bDist = joints[spec.jointKeys[3]];
+      addBoneSegment(
+        bProx,
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, spec.segmentLengths[0], 0),
+        spec.segmentRadii[0] * 0.42,
+      );
+      addBoneSegment(
+        bInter,
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, spec.segmentLengths[1], 0),
+        spec.segmentRadii[1] * 0.42,
+      );
+      addBoneSegment(
+        bDist,
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, spec.segmentLengths[2] * 0.82, 0),
+        spec.segmentRadii[2] * 0.4,
+      );
+    }
+  }
+
   return {
     side,
     root,
@@ -1380,8 +1516,54 @@ export function createArticulatedHandRig(
     skinMaterial,
     nailMaterial,
     jointMaterial: skinMaterial,
+    boneMaterial,
+    lensUniform,
     disposables,
   };
+}
+
+/**
+ * Switches hand visual rendering between Dermal, X-Ray Bone, Thermal Vascular, and Hybrid Edge modes.
+ */
+export function setHandRigLensMode(rig: HandRigInstance, mode: MaterialLensMode): void {
+  const modeFloat = mode === 'xray' ? 1 : mode === 'thermal' ? 2 : mode === 'hybrid' ? 3 : 0;
+  rig.lensUniform.value = modeFloat;
+
+  if (mode === 'xray') {
+    rig.skinMaterial.transparent = true;
+    rig.skinMaterial.opacity = 0.25;
+    rig.skinMaterial.depthWrite = false;
+    rig.skinMaterial.roughness = 0.42;
+    rig.nailMaterial.opacity = 0.38;
+    rig.nailMaterial.transparent = true;
+    rig.boneMaterial.visible = true;
+    rig.boneMaterial.opacity = 0.94;
+  } else if (mode === 'thermal') {
+    rig.skinMaterial.transparent = false;
+    rig.skinMaterial.opacity = 1.0;
+    rig.skinMaterial.depthWrite = true;
+    rig.skinMaterial.roughness = 0.72;
+    rig.nailMaterial.opacity = 1.0;
+    rig.nailMaterial.transparent = false;
+    rig.boneMaterial.visible = false;
+  } else if (mode === 'hybrid') {
+    rig.skinMaterial.transparent = true;
+    rig.skinMaterial.opacity = 0.68;
+    rig.skinMaterial.depthWrite = true;
+    rig.skinMaterial.roughness = 0.65;
+    rig.nailMaterial.opacity = 0.82;
+    rig.nailMaterial.transparent = true;
+    rig.boneMaterial.visible = true;
+    rig.boneMaterial.opacity = 0.45;
+  } else {
+    rig.skinMaterial.transparent = false;
+    rig.skinMaterial.opacity = 1.0;
+    rig.skinMaterial.depthWrite = true;
+    rig.skinMaterial.roughness = 0.9;
+    rig.nailMaterial.opacity = 1.0;
+    rig.nailMaterial.transparent = false;
+    rig.boneMaterial.visible = false;
+  }
 }
 
 /**

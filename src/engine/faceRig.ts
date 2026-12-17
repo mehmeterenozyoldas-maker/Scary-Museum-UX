@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { MaterialLensMode } from './types';
 
 export interface FacePoseInput {
   proximity: number; // 0..1 closeness to the frosted glass
@@ -24,6 +25,7 @@ export interface AbstractFaceRig {
     pointerY: number,
     heatHex: string,
     liveFace?: Partial<FacePoseInput>,
+    lensMode?: MaterialLensMode,
   ) => void;
   getBreathWorldPos: (out: THREE.Vector3) => THREE.Vector3;
   dispose: () => void;
@@ -564,9 +566,12 @@ export function createAbstractFaceRig(maxAnisotropy = 4): AbstractFaceRig {
     emissiveIntensity: 0.14,
   });
 
+  const faceLensUniform = { value: 0 };
+
   maskMaterial.onBeforeCompile = (shader) => {
     shader.uniforms.uHeatColor = { value: new THREE.Color('#d96b8a') };
     shader.uniforms.uProximity = { value: 0.0 };
+    shader.uniforms.uLensMode = faceLensUniform;
     maskMaterial.userData.shader = shader;
 
     shader.vertexShader =
@@ -581,6 +586,7 @@ export function createAbstractFaceRig(maxAnisotropy = 4): AbstractFaceRig {
     shader.fragmentShader =
       `uniform vec3 uHeatColor;
        uniform float uProximity;
+       uniform float uLensMode;
        varying vec3 vFaceWorldPos;
        varying vec3 vFaceNormalW;\n` +
       shader.fragmentShader.replace(
@@ -590,7 +596,16 @@ export function createAbstractFaceRig(maxAnisotropy = 4): AbstractFaceRig {
          float fres = pow(1.0 - max(0.0, abs(dot(viewD, normalize(vFaceNormalW)))), 2.15);
          float glassContact = smoothstep(-0.42, 0.12, vFaceWorldPos.z);
          vec3 dermalWarmth = mix(uHeatColor, vec3(0.92, 0.44, 0.56), 0.35);
-         totalEmissiveRadiance += dermalWarmth * (glassContact * uProximity * 0.28 + fres * uProximity * 0.24);`,
+         totalEmissiveRadiance += dermalWarmth * (glassContact * uProximity * 0.28 + fres * uProximity * 0.24);
+         if (uLensMode > 0.5 && uLensMode < 1.5) {
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.32, 0.68, 0.96), 0.72);
+           totalEmissiveRadiance += vec3(0.2, 0.58, 0.92) * fres * 0.85;
+         } else if (uLensMode >= 1.5 && uLensMode < 2.5) {
+           float coreWarm = smoothstep(-0.38, 0.15, vFaceWorldPos.z);
+           totalEmissiveRadiance = mix(vec3(0.4, 0.08, 0.58), vec3(1.0, 0.68, 0.22), coreWarm) * (0.62 + fres * 0.35);
+         } else if (uLensMode >= 2.5) {
+           totalEmissiveRadiance += vec3(0.56, 0.78, 1.0) * pow(1.0 - max(0.0, abs(dot(viewD, normalize(vFaceNormalW)))), 2.8);
+         }`,
       ).replace(
         '#include <dithering_fragment>',
         `#include <dithering_fragment>
@@ -604,6 +619,40 @@ export function createAbstractFaceRig(maxAnisotropy = 4): AbstractFaceRig {
   maskMesh.castShadow = true;
   maskMesh.receiveShadow = true;
   headGroup.add(maskMesh);
+
+  // Internal translucent cranial & jaw bone core for X-Ray / Hybrid lens modes
+  const skullMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color('#e8f4ff'),
+    emissive: new THREE.Color('#6db6f0'),
+    emissiveIntensity: 0.68,
+    roughness: 0.36,
+    transparent: true,
+    opacity: 0.85,
+    visible: false,
+  });
+  const craniumGeo = new THREE.SphereGeometry(0.275, 22, 18);
+  const jawGeo = new THREE.CylinderGeometry(0.16, 0.105, 0.26, 16);
+  const orbitSocketGeo = new THREE.TorusGeometry(0.055, 0.015, 8, 18);
+  disposables.push(skullMat, craniumGeo, jawGeo, orbitSocketGeo);
+
+  const skullGroup = new THREE.Group();
+  const craniumMesh = new THREE.Mesh(craniumGeo, skullMat);
+  craniumMesh.scale.set(0.95, 1.12, 1.08);
+  craniumMesh.position.set(0, 0.06, -0.02);
+  skullGroup.add(craniumMesh);
+
+  const jawBoneMesh = new THREE.Mesh(jawGeo, skullMat);
+  jawBoneMesh.scale.set(1.02, 1.0, 0.88);
+  jawBoneMesh.position.set(0, -0.155, 0.09);
+  jawBoneMesh.rotation.x = 0.24;
+  skullGroup.add(jawBoneMesh);
+
+  for (const side of [-1, 1]) {
+    const rim = new THREE.Mesh(orbitSocketGeo, skullMat);
+    rim.position.set(side * 0.112, 0.042, 0.26);
+    skullGroup.add(rim);
+  }
+  headGroup.add(skullGroup);
 
   // Soft Crown & Temple Hair Volume
   const hairMat = new THREE.MeshStandardMaterial({
@@ -700,6 +749,7 @@ export function createAbstractFaceRig(maxAnisotropy = 4): AbstractFaceRig {
     pointerY: number,
     heatHex: string,
     liveFace?: Partial<FacePoseInput>,
+    lensMode: MaterialLensMode = 'dermal',
   ) => {
     const targetZ = THREE.MathUtils.lerp(-1.25, -0.34, proximity);
     const targetY = 0.16 + Math.sin(time * 0.48) * 0.018 + pointerY * 0.04;
@@ -719,10 +769,15 @@ export function createAbstractFaceRig(maxAnisotropy = 4): AbstractFaceRig {
 
     const visAlpha = THREE.MathUtils.smoothstep(proximity, 0.05, 0.72);
     root.visible = visAlpha > 0.01;
-    maskMaterial.opacity = visAlpha;
-    hairMat.opacity = visAlpha;
-    eyeMat.opacity = visAlpha;
-    lidMat.opacity = visAlpha;
+    faceLensUniform.value = lensMode === 'xray' ? 1 : lensMode === 'thermal' ? 2 : lensMode === 'hybrid' ? 3 : 0;
+
+    const skinOpacityScale = lensMode === 'xray' ? 0.3 : lensMode === 'hybrid' ? 0.68 : 1.0;
+    maskMaterial.opacity = visAlpha * skinOpacityScale;
+    hairMat.opacity = visAlpha * (lensMode === 'xray' ? 0.25 : 1.0);
+    eyeMat.opacity = visAlpha * (lensMode === 'xray' ? 0.35 : 1.0);
+    lidMat.opacity = visAlpha * skinOpacityScale;
+    skullMat.visible = root.visible && (lensMode === 'xray' || lensMode === 'hybrid');
+    skullMat.opacity = visAlpha * (lensMode === 'xray' ? 0.92 : 0.42);
 
     if (maskMaterial.userData.shader) {
       maskMaterial.userData.shader.uniforms.uHeatColor.value.set(heatHex);

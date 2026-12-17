@@ -756,24 +756,63 @@ export function computeCinematicCameraTargets(
   handCenterY: number,
   intensity: number,
   dollyModDelta = 0,
+  cameraAngle: 'front' | 'macro' | 'oblique' | 'overhead' = 'front',
 ): CinematicCameraTarget {
   const portraitBoost = aspect < 1 ? 1 / Math.max(0.55, aspect) : 1;
   const baseZ = 2.65 * Math.min(1.65, portraitBoost);
 
+  let angleOffsetX = 0;
+  let angleOffsetY = 0;
+  let angleOffsetZ = 0;
+  let angleLookX = 0;
+  let angleLookY = 0;
+  let angleFovDelta = 0;
+
+  switch (cameraAngle) {
+    case 'macro':
+      angleOffsetZ = -0.66;
+      angleOffsetY = -0.02;
+      angleLookY = 0.08;
+      angleFovDelta = -5.0;
+      break;
+    case 'oblique':
+      angleOffsetX = 0.92;
+      angleOffsetY = 0.14;
+      angleOffsetZ = -0.22;
+      angleLookX = -0.04;
+      angleLookY = 0.11;
+      angleFovDelta = 1.5;
+      break;
+    case 'overhead':
+      angleOffsetX = 0.0;
+      angleOffsetY = 0.88;
+      angleOffsetZ = -0.18;
+      angleLookY = 0.04;
+      angleFovDelta = 2.5;
+      break;
+    case 'front':
+    default:
+      break;
+  }
+
   const dollyIn =
     (faceProximity * 0.38 + weights.pinch * 0.24 - weights.spread * 0.14 + dollyModDelta * 0.35) *
     intensity;
-  const posZ = clampRange(baseZ - dollyIn, 1.85, 3.85);
-  const posX = clampRange(handCenterX * 0.16 * intensity, -0.28, 0.28);
-  const posY = clampRange(0.12 + handCenterY * 0.11 * intensity + faceProximity * 0.05 * intensity, -0.1, 0.35);
+  const posZ = clampRange(baseZ + angleOffsetZ - dollyIn, 1.48, 3.85);
+  const posX = clampRange(angleOffsetX + handCenterX * 0.16 * intensity, -1.15, 1.15);
+  const posY = clampRange(
+    0.12 + angleOffsetY + handCenterY * 0.11 * intensity + faceProximity * 0.05 * intensity,
+    -0.2,
+    1.15,
+  );
 
-  const lookX = clampRange(handCenterX * 0.08 * intensity, -0.18, 0.18);
-  const lookY = clampRange(0.1 + faceProximity * 0.05 * intensity, -0.05, 0.25);
+  const lookX = clampRange(angleLookX + handCenterX * 0.08 * intensity, -0.25, 0.25);
+  const lookY = clampRange(0.1 + angleLookY + faceProximity * 0.05 * intensity, -0.08, 0.28);
 
   const fov = clampRange(
-    42 + (weights.spread * 4.5 - weights.pinch * 3.8 - faceProximity * 2.5) * intensity,
-    35,
-    50,
+    42 + angleFovDelta + (weights.spread * 4.5 - weights.pinch * 3.8 - faceProximity * 2.5) * intensity,
+    31,
+    52,
   );
 
   // Focus smoothly racks from glass surface (0) onto pressed fingertips (0.45) to approaching face (0.9)
